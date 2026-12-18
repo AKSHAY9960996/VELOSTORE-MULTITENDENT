@@ -4,6 +4,7 @@ import sqlite3
 import hashlib
 import time
 import re
+import threading
 from security import hash_password as _hash_password, validate_new_password, verify_password as _verify_password
 from collections.abc import Mapping
 import requests as _requests
@@ -435,82 +436,171 @@ class Database:
 # Master Database connection
 # ---------------------------------------------------------------------------
 
+_WRITE_PREFIXES = ('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'ALTER', 'DROP')
+
+
+class _ReusableCursor:
+    """
+    Cursor handed out by _ReusableTursoConn. It runs every statement through the owning
+    connection so a stale Turso stream is detected and healed here too, because most call
+    sites do ``conn.cursor().execute(...)`` and never touch conn.execute().
+    """
+
+    def __init__(self, owner):
+        self._owner = owner
+        self._cur = owner._conn.cursor()
+
+    def execute(self, sql, params=None):
+        self._owner._run(self, 'execute', sql, (params,) if params is not None else ())
+        return self
+
+    def executemany(self, sql, seq_of_params):
+        self._owner._run(self, 'executemany', sql, (seq_of_params,))
+        return self
+
+    def fetchone(self):
+        with self._owner._lock:
+            return self._cur.fetchone()
+
+    def fetchall(self):
+        with self._owner._lock:
+            return self._cur.fetchall()
+
+    def fetchmany(self, size=None):
+        with self._owner._lock:
+            return self._cur.fetchmany(size) if size is not None else self._cur.fetchmany()
+
+    def __iter__(self):
+        for row in self.fetchall():
+            yield row
+
+    def close(self):
+        try:
+            self._cur.close()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        # description, lastrowid, rowcount, ...
+        return getattr(self._cur, name)
+
+
 class _ReusableTursoConn:
     """
     Per-process cached Turso connection with auto-reconnect.
 
     Why:  Every call to _connect_turso() opens a new TLS + HTTP/2 session to
-          Turso's servers (300-800 ms of latency). With Gunicorn sync workers
-          each process handles one request at a time, so sharing one connection
-          per process is safe — no concurrent access within a single process.
+          Turso's servers (300-800 ms of latency). Sharing one connection per
+          process avoids that cost on every request.
 
-    Reconnect: Turso closes idle connections server-side after a few minutes.
-          When we detect a stale connection (any exception whose message
-          contains "closed", "reset", "eof", or "broken pipe") we transparently
-          reconnect and retry the operation once so the caller never sees the
-          error.
+    Reconnect: Turso drops idle connections server-side (after a few minutes the
+          "stream" is gone and every query fails with
+          "Hrana: status=404 ... stream not found"). When we detect a stale
+          connection we transparently reconnect and retry the statement once, so the
+          caller never sees the error.
+
+    Safety rule: a retry is only done when there are NO uncommitted writes on the
+          connection. If the stream died in the middle of a transaction, the
+          uncommitted work is already lost on Turso's side, so we reconnect (so the
+          next request works) but raise the original error instead of pretending
+          the write succeeded.
+
+    Threads: gunicorn runs with --threads, so several requests can share this
+          connection. A lock makes each statement / fetch / commit atomic with
+          respect to the raw connection.
 
     close(): Made a no-op so the many existing ``conn.close()`` call-sites
           don't destroy the cached connection.
     """
 
-    _RECONNECT_HINTS = ('closed', 'reset', 'eof', 'broken pipe', 'pipe', 'connection')
+    _RECONNECT_HINTS = ('closed', 'reset', 'eof', 'broken pipe', 'pipe', 'connection',
+                        'stream not found', 'stream expired', 'baton', 'status=404')
 
     def __init__(self, url: str, token: str):
         self._url = url
         self._token = token
+        self._lock = threading.RLock()
+        self._dirty = False          # True while there are uncommitted writes
         self._conn = _connect_turso(url, token)
 
     def _reconnect(self):
-        try:
-            self._conn = _connect_turso(self._url, self._token)
-        except Exception as exc:
-            raise RuntimeError(f'[DB] Turso reconnect failed: {exc}') from exc
+        with self._lock:
+            old = self._conn
+            try:
+                self._conn = _connect_turso(self._url, self._token)
+            except Exception as exc:
+                raise RuntimeError(f'[DB] Turso reconnect failed: {exc}') from exc
+            try:
+                old.close()
+            except Exception:
+                pass
+            print('[DB] Turso connection was stale - reconnected.', flush=True)
 
     def _is_stale_error(self, exc: Exception) -> bool:
         msg = str(exc).lower()
         return any(hint in msg for hint in self._RECONNECT_HINTS)
 
+    def _run(self, cursor, method, sql, args):
+        """Run one statement on `cursor`, healing a stale connection once if it is safe to."""
+        is_write = sql.lstrip().upper().startswith(_WRITE_PREFIXES)
+        with self._lock:
+            try:
+                getattr(cursor._cur, method)(sql, *args)
+            except Exception as exc:
+                if not self._is_stale_error(exc):
+                    raise
+                had_pending_writes = self._dirty
+                self._reconnect()
+                if had_pending_writes:
+                    self._dirty = False
+                    raise            # uncommitted work was lost - do not hide it
+                cursor._cur = self._conn.cursor()
+                getattr(cursor._cur, method)(sql, *args)
+            if is_write:
+                self._dirty = True
+
     # --- public API (mirrors the sqlite3 / LibsqlConnectionWrapper interface) ---
 
     def close(self):
-        pass  # intentional no-op — keep the connection alive between requests
+        pass  # intentional no-op - keep the connection alive between requests
 
     def cursor(self):
-        return self._conn.cursor()
+        with self._lock:
+            return _ReusableCursor(self)
 
     def commit(self):
-        try:
-            return self._conn.commit()
-        except Exception as exc:
-            if self._is_stale_error(exc):
+        with self._lock:
+            try:
+                result = self._conn.commit()
+            except Exception as exc:
+                if not self._is_stale_error(exc):
+                    raise
+                had_pending_writes = self._dirty
                 self._reconnect()
+                self._dirty = False
+                if had_pending_writes:
+                    raise            # the writes never reached Turso
                 return self._conn.commit()
-            raise
+            self._dirty = False
+            return result
 
     def rollback(self):
-        try:
-            return self._conn.rollback()
-        except Exception:
-            pass  # best-effort on a stale connection
+        with self._lock:
+            self._dirty = False
+            try:
+                return self._conn.rollback()
+            except Exception:
+                pass  # best-effort on a stale connection
 
     def execute(self, sql, params=None):
-        try:
-            return self._conn.execute(sql, params)
-        except Exception as exc:
-            if self._is_stale_error(exc):
-                self._reconnect()
-                return self._conn.execute(sql, params)
-            raise
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
 
     def executemany(self, sql, seq):
-        try:
-            return self._conn.executemany(sql, seq)
-        except Exception as exc:
-            if self._is_stale_error(exc):
-                self._reconnect()
-                return self._conn.executemany(sql, seq)
-            raise
+        cur = self.cursor()
+        cur.executemany(sql, seq)
+        return cur
 
     def __getattr__(self, name):
         # Forward anything else (e.g. row_factory) to the real connection
@@ -1109,6 +1199,3 @@ def get_connection():
 def is_turso() -> bool:
     """Check if the default DB is using Turso."""
     return _default_db.is_turso
-
-
-
