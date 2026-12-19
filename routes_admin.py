@@ -236,6 +236,8 @@ def admin_dashboard():
     total_orders   = query_db('SELECT COUNT(*) as cnt FROM orders', one=True)['cnt']
     total_revenue  = query_db("SELECT COALESCE(SUM(total),0) as rev FROM orders WHERE status NOT IN ('Cancelled', 'Expired')", one=True)['rev']
     pending_orders = query_db("SELECT COUNT(*) as cnt FROM orders WHERE status = 'Reserved'", one=True)['cnt']
+    # Confirmed orders only: Confirmed + Shipped (Shipped orders were confirmed first). Excludes Reserved, Pending, Cancelled, Expired.
+    confirmed_orders = query_db("SELECT COUNT(*) as cnt FROM orders WHERE status IN ('Confirmed', 'Shipped')", one=True)['cnt']
     low_stock      = query_db('SELECT * FROM products WHERE stock <= 2 AND stock > 0 ORDER BY stock ASC')
     out_of_stock   = query_db('SELECT COUNT(*) as cnt FROM products WHERE stock = 0', one=True)['cnt']
     recent_orders  = query_db(
@@ -254,6 +256,7 @@ def admin_dashboard():
                            total_orders=total_orders,
                            total_revenue=total_revenue,
                            pending_orders=pending_orders,
+                           confirmed_orders=confirmed_orders,
                            low_stock=low_stock,
                            out_of_stock=out_of_stock,
                            recent_orders=recent_orders,
